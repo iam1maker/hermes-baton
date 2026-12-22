@@ -212,6 +212,8 @@ interface StateSnapshot {
   phrases?: Record<string, string>
   config?: EditableConfig
   head?: number
+  stateRev?: number
+  sttRev?: number
   logs?: string[]
 }
 
@@ -247,6 +249,8 @@ interface DaemonEvent {
 interface EventsResponse {
   pid?: number
   bootAt?: number
+  stateRev?: number
+  sttRev?: number
   cursor?: number
   head?: number
   events?: DaemonEvent[]
@@ -452,12 +456,46 @@ interface ListenWindow {
 }
 const listenWin: ListenWindow = { until: 0, phase: 'idle', text: '', entry: null, note: '', lingerMs: 8000 }
 
+let disposed = false
+let sttCardMounted = false
+let lastStateRev: number | null = null
+let lastSttRev: number | null = null
+let pollInFlight = false
+let listenTickTimer: TimerId | null = null
+
+function scheduleListenTick(): void {
+  if (disposed) return
+  cancel(listenTickTimer)
+  listenTickTimer = null
+  if (!listenWin.until) return
+  const step = () => {
+    listenTickTimer = null
+    if (disposed || !listenWin.until) return
+    if (Date.now() > listenWin.until) {
+      const phase = listenWin.phase
+      listenWin.until = 0
+      if (phase === 'waiting' || phase === 'capturing') listenSettle('timeout')
+      else if (phase !== 'idle') {
+        listenWin.phase = 'idle'
+        publish()
+      }
+      return
+    }
+    if (listenWin.phase === 'waiting' || listenWin.phase === 'capturing') {
+      publish()
+    }
+    listenTickTimer = later(step, 500)
+  }
+  listenTickTimer = later(step, 500)
+}
+
 function startListenWindow(ms: number): void {
   listenWin.until = Date.now() + ms
   listenWin.phase = 'waiting'
   listenWin.text = ''
   listenWin.entry = null
   listenWin.note = ''
+  scheduleListenTick()
   publish()
 }
 
@@ -473,6 +511,7 @@ function listenRemain(): number {
 function listenSettle(phase: 'done' | 'timeout' | 'error'): void {
   listenWin.phase = phase
   listenWin.until = Date.now() + listenWin.lingerMs
+  scheduleListenTick()
   publish()
 }
 
@@ -562,16 +601,28 @@ function errText(error: unknown): string {
   return String((e && e.message) || error)
 }
 
-async function refreshState(): Promise<void> {
+async function refreshState(forceStt = false): Promise<void> {
+  if (disposed) return
+  let prevSttRev = lastSttRev
   try {
     const snap = await api<StateSnapshot>('/state', { timeoutMs: 15000 })
+    if (disposed) return
     store.snap = snap
     store.error = null
+    if (typeof snap.stateRev === 'number') lastStateRev = snap.stateRev
+    if (typeof snap.sttRev === 'number') lastSttRev = snap.sttRev
     applyRuntimeConfig(snap)
   } catch (error) {
+    if (disposed) return
     store.error = errText(error)
   }
-  refreshStt()
+  const shouldFetchStt =
+    forceStt ||
+    store.stt === null ||
+    (typeof lastSttRev === 'number' && lastSttRev !== prevSttRev)
+  if (shouldFetchStt && sttCardMounted) {
+    void refreshStt()
+  }
   publish()
 }
 
@@ -835,9 +886,12 @@ async function domHas(body: string): Promise<boolean> {
   const first = composerDomText()
   if (first === null) return true // cannot verify: trust the ack
   if (first.includes(probe)) return true
-  await sleep(120) // the editor repaints asynchronously: give it one beat
+  await sleep(16) // give React one animation frame to commit
   const second = composerDomText()
-  return second === null ? true : second.includes(probe)
+  if (second === null || second.includes(probe)) return true
+  await sleep(104)
+  const third = composerDomText()
+  return third === null ? true : third.includes(probe)
 }
 
 async function insertIntoComposer(text: string, mode?: ComposerInsertMode): Promise<boolean> {
@@ -1156,19 +1210,25 @@ function onDomKey(raw: unknown, down: boolean): void {
 
 let pollTimer: TimerId | null = null
 let refreshTimer: TimerId | null = null // legacy from the original JS: declared, never used; kept as-is.
-void pollTimer
 void refreshTimer
 let tickCount = 0
 
-async function tick(): Promise<void> {
+async function tick(): Promise<number> {
+  if (disposed) return 2000
   tickCount += 1
+  const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  const waitMs = store.cursor === null ? 0 : (hidden ? 25000 : 20000)
+  const startedAt = Date.now()
+  let usedLongPoll = false
   try {
-    const payload = await api<EventsResponse>('/events?since=' + (store.cursor === null ? 'head' : store.cursor), { timeoutMs: 15000 })
+    const query =
+      store.cursor === null
+        ? '/events?since=head'
+        : '/events?since=' + String(store.cursor) + (waitMs > 0 ? '&waitMs=' + String(waitMs) : '')
+    const payload = await api<EventsResponse>(query, { timeoutMs: waitMs > 0 ? waitMs + 10000 : 15000 })
+    if (disposed) return 2000
+    const elapsed = Date.now() - startedAt
     if (payload && typeof payload.cursor === 'number') {
-      // After a daemon restart seq goes back to 1 while cursor still sits on the old
-      // process's large number: then since=37 > head=3, the slice is always empty and every
-      // event is lost (symptom: keys show up in daemon.log, Hermes does nothing). Detect a
-      // new instance by bootAt and pull the cursor back to head when needed.
       const bootChanged = payload.bootAt !== undefined && store.bootId !== null && payload.bootAt !== store.bootId
       const rewound = typeof payload.head === 'number' && store.cursor !== null && payload.head < store.cursor
       if (payload.bootAt !== undefined) store.bootId = payload.bootAt
@@ -1182,34 +1242,41 @@ async function tick(): Promise<void> {
         for (const event of payload.events) handleEvent(event)
         store.lastEventAt = Date.now()
       }
+
+      if (typeof payload.stateRev === 'number') {
+        usedLongPoll = waitMs > 0 && elapsed >= 100
+        const stateDirty = bootChanged || lastStateRev === null || payload.stateRev !== lastStateRev
+        const sttDirty =
+          sttCardMounted && (bootChanged || lastSttRev === null || payload.sttRev !== lastSttRev)
+        if (stateDirty) {
+          void refreshState(sttDirty)
+        } else if (sttDirty && typeof payload.sttRev === 'number') {
+          lastSttRev = payload.sttRev
+          void refreshStt()
+        }
+      } else if (tickCount % 4 === 1) {
+        // Legacy / test-mock path (no stateRev field): keep 4-tick snapshot cadence.
+        void refreshState()
+      }
+    } else if (tickCount % 4 === 1) {
+      void refreshState()
     }
     if (store.error) {
       store.error = null
       publish()
     }
   } catch (error) {
+    if (disposed) return 2000
     const message = errText(error)
     if (store.error !== message) {
       store.error = message
       publish()
     }
+    return 2000
   }
-  // Window self-test: countdown and expiry are advanced here (400ms per tick, second-level is enough).
-  if (listenWin.until) {
-    if (Date.now() > listenWin.until) {
-      const phase = listenWin.phase
-      listenWin.until = 0
-      if (phase === 'waiting' || phase === 'capturing') listenSettle('timeout')
-      else if (phase !== 'idle') {
-        listenWin.phase = 'idle'
-        publish()
-      }
-    } else if (listenWin.phase === 'waiting' || listenWin.phase === 'capturing') {
-      publish()
-    }
-  }
-  // A snapshot is cheaper than the event stream but less urgent: every 4th tick, plus after local actions.
-  if (tickCount % 4 === 1) refreshState()
+  if (usedLongPoll) return 50
+  if (waitMs > 0 && Date.now() - startedAt >= 100) return 50
+  return hidden ? 2000 : 400
 }
 
 /** Daemon notice → local text. Known kinds are localised; unknown kinds pass the backend text through. */
@@ -1305,12 +1372,21 @@ function handleEvent(event: DaemonEvent): void {
 }
 
 function startPolling(): void {
-  const interval = () => (typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 2000 : 400)
-  const loop = () => {
-    tick()
-    pollTimer = later(loop, interval())
+  if (disposed || pollInFlight) return
+  const loop = async () => {
+    if (disposed || pollInFlight) return
+    pollInFlight = true
+    let nextMs = 400
+    try {
+      nextMs = await tick()
+    } finally {
+      pollInFlight = false
+    }
+    if (!disposed) {
+      pollTimer = later(() => void loop(), nextMs)
+    }
   }
-  loop()
+  void loop()
 }
 
 /* ── UI atoms ─────────────────────────────────────────────────────────── */
@@ -2078,6 +2154,13 @@ async function patchConfig(patch: Partial<EditableConfig>): Promise<boolean> {
 
 function SttCard() {
   const s = useStore()
+  useEffect(() => {
+    sttCardMounted = true
+    if (store.stt === null) void refreshStt()
+    return () => {
+      sttCardMounted = false
+    }
+  }, [])
   const info: SttInfo = s.stt || {}
   const summary = sttSummary(s.stt)
   // No snapshot plus a recorded failure means "unknown", not "nothing installed".
@@ -3187,6 +3270,10 @@ const plugin = {
   name: L.plugin.name,
   description: L.plugin.description,
   register(ctx: PluginContext) {
+    disposed = false
+    pollInFlight = false
+    lastStateRev = null
+    lastSttRev = null
     CTX = ctx
     REST = (path: string, options?: PluginRestOptions) => ctx.rest(path, options)
     readPrefs()
@@ -3223,6 +3310,11 @@ const plugin = {
     ctx.addEventListener(window, 'keyup', event => onDomKey(event, false), true)
 
     ctx.onDispose(() => {
+      disposed = true
+      cancel(pollTimer)
+      pollTimer = null
+      cancel(listenTickTimer)
+      listenTickTimer = null
       timers.forEach(id => clearTimeout(id))
       timers.clear()
       engine.states = {}

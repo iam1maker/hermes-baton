@@ -14,9 +14,20 @@ class FrameAccumulator {
   /** Append one notification and return every complete frame it produced. */
   append(chunk) {
     if (chunk.length === 0) return [];
-    const merged = new Uint8Array(this.#pending.length + chunk.length);
+    const pendingLen = this.#pending.length;
+    if (pendingLen === 0) {
+      const frames2 = [];
+      let offset2 = 0;
+      while (chunk.length - offset2 >= this.frameSize) {
+        frames2.push(chunk.subarray(offset2, offset2 + this.frameSize));
+        offset2 += this.frameSize;
+      }
+      this.#pending = offset2 < chunk.length ? chunk.slice(offset2) : new Uint8Array(0);
+      return frames2;
+    }
+    const merged = new Uint8Array(pendingLen + chunk.length);
     merged.set(this.#pending, 0);
-    merged.set(chunk, this.#pending.length);
+    merged.set(chunk, pendingLen);
     const frames = [];
     let offset = 0;
     while (merged.length - offset >= this.frameSize) {

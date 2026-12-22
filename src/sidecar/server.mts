@@ -19,14 +19,16 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 
 import { SidecarTransport } from './vendor/ble/sidecar.js'
-import { RemoteMicService, hidUsageToCode, type RemoteMicState, type TranscriptEntry } from './vendor/plugin/service.js'
+import { RemoteMicService, hidUsageToCode, type PcmTranscriber, type RemoteMicState, type TranscriptEntry } from './vendor/plugin/service.js'
+import { encodeWav } from './vendor/audio/wav.js'
 import { createSenseVoiceTranscriber, sherpaLookup } from './stt/sensevoice.mjs'
 import {
   loadDeviceProfiles,
@@ -420,10 +422,17 @@ function validatePhraseRefs(keyMap: NormalizedKeyMap, phrases: Record<string, st
 /* ────────────────────────── logging ────────────────────────── */
 
 const logs: string[] = []
-function log(message: string): void {
-  const line = `${new Date().toISOString()} ${message}`
-  logs.push(line.length > 4000 ? `${line.slice(0, 4000)}…` : line)
-  if (logs.length > 200) logs.splice(0, logs.length - 200)
+let logFlushTimer: NodeJS.Timeout | null = null
+let logFlushInFlight = false
+let logDirty = false
+
+function flushLogsNowSync(): void {
+  if (logFlushTimer) {
+    clearTimeout(logFlushTimer)
+    logFlushTimer = null
+  }
+  if (!logDirty) return
+  logDirty = false
   try {
     writeFileSync(DAEMON_LOG, `${logs.slice(-80).join('\n')}\n`)
   } catch {
@@ -431,16 +440,68 @@ function log(message: string): void {
   }
 }
 
-/* ────────────────────────── event ring ────────────────────────── */
+async function flushLogsAsync(): Promise<void> {
+  if (logFlushInFlight || !logDirty) return
+  logFlushInFlight = true
+  try {
+    while (logDirty) {
+      logDirty = false
+      await writeFile(DAEMON_LOG, `${logs.slice(-80).join('\n')}\n`).catch(() => undefined)
+    }
+  } finally {
+    logFlushInFlight = false
+  }
+}
+
+function log(message: string): void {
+  const line = `${new Date().toISOString()} ${message}`
+  logs.push(line.length > 4000 ? `${line.slice(0, 4000)}…` : line)
+  if (logs.length > 200) logs.splice(0, logs.length - 200)
+  logDirty = true
+  if (logFlushTimer === null) {
+    logFlushTimer = setTimeout(() => {
+      logFlushTimer = null
+      void flushLogsAsync()
+    }, 250)
+    logFlushTimer.unref?.()
+  }
+}
+
+/* ────────────────────────── event ring & revisions ────────────────────────── */
 
 const events: DaemonEvent[] = []
 let seq = 0
+let stateRev = 1
+let sttRev = 1
 /** Backup copy of the last transcript, so `/consume` still answers after a UI reload. */
 let fallbackPending: PendingTranscript | null = null
+const eventWaiters = new Set<() => void>()
+
+function bumpStateRev(): void {
+  stateRev += 1
+}
+
+function bumpSttRev(): void {
+  sttRev += 1
+  stateRev += 1
+}
+
+function wakeWaiters(): void {
+  if (eventWaiters.size === 0) return
+  for (const wake of Array.from(eventWaiters)) wake()
+}
+
 function pushEvent(type: string, payload: unknown): void {
   seq += 1
   events.push({ seq, type, at: Date.now(), payload })
   if (events.length > 400) events.splice(0, events.length - 400)
+  if (type === 'state' || type === 'device' || type === 'transcript' || type === 'error') {
+    stateRev += 1
+  }
+  if (type === 'stt-install') {
+    sttRev += 1
+  }
+  wakeWaiters()
 }
 
 /* ────────────────────────── transcriber ────────────────────────── */
@@ -494,13 +555,28 @@ function transcriberFor(config: Config): ServerTranscriber {
   return async (wav, signal, options = {}) => {
     if (signal?.aborted) throw new Error('aborted')
     if (options.record !== false) {
+      void writeFile(LAST_WAV, wav).catch(() => undefined)
+    }
+    return local.transcribe(wav, { language: config.language })
+  }
+}
+
+function pcmTranscriberFor(config: Config): PcmTranscriber | undefined {
+  if (config.sttBaseUrl || !local.paths.ok) return undefined
+  return async (samples, sampleRate, signal) => {
+    if (signal?.aborted) throw new Error('aborted')
+    const result = local.transcribePcm(samples, sampleRate, { language: config.language })
+    // Defer WAV serialization & disk write off the critical STT latency path.
+    const pcmCopy = new Int16Array(samples)
+    setImmediate(() => {
       try {
-        writeFileSync(LAST_WAV, wav)
+        const wav = encodeWav(pcmCopy, sampleRate)
+        void writeFile(LAST_WAV, new Uint8Array(wav)).catch(() => undefined)
       } catch {
         /* the last-utterance copy is a debug aid */
       }
-    }
-    return local.transcribe(wav, { language: config.language })
+    })
+    return result
   }
 }
 
@@ -634,6 +710,7 @@ const service = new RemoteMicService({
   // Key lookup: model registry first, built-in table as fallback (effective immediately after POST /devices/reload).
   resolveCode,
   transcribe: transcriberFor(config),
+  transcribePcm: pcmTranscriberFor(config),
   preflight: () => {
     if (!existsSync(BRIDGE_PATH)) {
       return `Bluetooth bridge not found at ${BRIDGE_PATH} (reinstalling the plugin fixes this)`
@@ -713,16 +790,36 @@ armAuthWatch()
 
 /* ────────────────────────── history ────────────────────────── */
 
+let historyCount = existsSync(HISTORY_FILE)
+  ? (() => {
+      try {
+        return readFileSync(HISTORY_FILE, 'utf8').split('\n').filter(Boolean).length
+      } catch {
+        return 0
+      }
+    })()
+  : 0
+let historyWriteChain: Promise<void> = Promise.resolve()
+
 function appendHistory(entry: TranscriptEntry): void {
-  try {
-    const line = JSON.stringify({ text: entry.text, at: entry.at, audioSeconds: entry.audioSeconds }) + '\n'
-    const existing = existsSync(HISTORY_FILE) ? readFileSync(HISTORY_FILE, 'utf8').split('\n').filter(Boolean) : []
-    existing.push(line.trim())
-    const kept = existing.slice(-config.historyLimit)
-    writeFileSync(HISTORY_FILE, `${kept.join('\n')}\n`, { mode: 0o600 })
-  } catch (error) {
-    log(`failed to write history: ${error instanceof Error ? error.message : String(error)}`)
-  }
+  const line = JSON.stringify({ text: entry.text, at: entry.at, audioSeconds: entry.audioSeconds }) + '\n'
+  historyCount += 1
+  bumpStateRev()
+  const limit = config.historyLimit
+  const compactThreshold = Math.max(limit + 32, Math.round(limit * 1.25))
+  historyWriteChain = historyWriteChain
+    .then(async () => {
+      await appendFile(HISTORY_FILE, line, { mode: 0o600 })
+      if (historyCount > compactThreshold && existsSync(HISTORY_FILE)) {
+        const existing = readFileSync(HISTORY_FILE, 'utf8').split('\n').filter(Boolean)
+        const kept = existing.slice(-limit)
+        historyCount = kept.length
+        await writeFile(HISTORY_FILE, `${kept.join('\n')}\n`, { mode: 0o600 })
+      }
+    })
+    .catch(error => {
+      log(`failed to write history: ${error instanceof Error ? error.message : String(error)}`)
+    })
 }
 
 function readHistory(limit = 50): unknown[] {
@@ -811,7 +908,8 @@ function startInstall(what: InstallWhat, script: string, args: string[]): Instal
       }
       local.dispose()
       local = buildLocal()
-      service.setTranscriber(transcriberFor(config))
+      service.setTranscriber(transcriberFor(config), pcmTranscriberFor(config))
+      bumpSttRev()
       pushEvent('state', { state: service.state, detail: lastDetail })
     } catch (error) {
       log(`[stt] post-install reload failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -895,8 +993,21 @@ function sttReport(): unknown {
 let knownDevices: ListedDevice[] = []
 let knownDevicesAt = 0
 
+let cachedProfilesKey = ''
+let cachedProfilesList: ReturnType<typeof describeRegistry> = []
+
+function cachedProfiles(profileId: string | null) {
+  const key = `${registry.profiles.length}:${profileId ?? ''}`
+  if (key !== cachedProfilesKey) {
+    cachedProfilesKey = key
+    cachedProfilesList = describeRegistry(registry, profileId)
+  }
+  return cachedProfilesList
+}
+
 function snapshot() {
   const profile = currentProfile()
+  const profileId = profile ? profile.id : null
   // Expose only the keys the *current model* really sends: settings.json may still hold the previous
   // remote's defaults (e.g. leftover Enter/InputSource in Xiaomi mode). Rendering this view keeps the page
   // from showing "Chromecast keys while the current remote is a Xiaomi". The full map stays in keys.stored.
@@ -908,11 +1019,13 @@ function snapshot() {
     now: Date.now(),
     pid: process.pid,
     uptimeMs: Date.now() - startedAt,
+    stateRev,
+    sttRev,
     state: service.state,
     detail: lastDetail,
     device,
-    profileId: profile ? profile.id : null,
-    profiles: describeRegistry(registry, profile ? profile.id : null),
+    profileId,
+    profiles: cachedProfiles(profileId),
     devicesDir: DEVICES_DIR,
     battery: service.diagnostics.battery ?? null,
     diagnostics: service.diagnostics,
@@ -951,12 +1064,7 @@ function snapshot() {
 }
 
 function readHistoryCount(): number {
-  if (!existsSync(HISTORY_FILE)) return 0
-  try {
-    return readFileSync(HISTORY_FILE, 'utf8').split('\n').filter(Boolean).length
-  } catch {
-    return 0
-  }
+  return historyCount
 }
 
 function editable(current: Config) {
@@ -1021,6 +1129,7 @@ function applyPatch(patch: unknown) {
     log(`recognition model switched: ${local.paths.model || '(missing)'} · ${local.paths.precision || '?'}`)
   }
   applyConfigToRuntime()
+  bumpSttRev()
   // A different remote means the bridge has to be re-spawned with new filters.
   if (`${config.deviceId}\u0000${config.deviceName}` !== previousDevice) {
     refreshBridgeArgs()
@@ -1030,6 +1139,7 @@ function applyPatch(patch: unknown) {
     void service.restart().catch(error => log(`restart for new device failed: ${error instanceof Error ? error.message : String(error)}`))
   }
   log(`settings updated: ${Object.keys(patch).join(', ') || 'empty patch'}`)
+  wakeWaiters()
   return editable(config)
 }
 
@@ -1048,7 +1158,7 @@ function pickSaved(patch: Record<string, unknown>): Record<string, unknown> {
 }
 
 function applyConfigToRuntime(): void {
-  service.setTranscriber(transcriberFor(config))
+  service.setTranscriber(transcriberFor(config), pcmTranscriberFor(config))
   service.setAudioOptions({
     gapMs: config.gapMs,
     maxMs: config.maxMs,
@@ -1064,7 +1174,9 @@ function resetConfig() {
   local.dispose()
   local = buildLocal()
   applyConfigToRuntime()
+  bumpSttRev()
   log('settings restored to defaults')
+  wakeWaiters()
   return editable(config)
 }
 
@@ -1184,12 +1296,15 @@ function readBody(req: IncomingMessage, limit = 64 * 1024): Promise<Record<strin
  * process table directly and put "another bridge is running" into /state.competitors so the page can ask the user to close it.
  */
 let competitorCache: { at: number; list: Competitor[] } = { at: 0, list: [] }
-function findCompetingBridges(): Competitor[] {
-  if (Date.now() - competitorCache.at < 20_000) return competitorCache.list
-  let list: Competitor[] = []
-  try {
-    const out = execFileSync('ps', ['-Ao', 'pid=,command='], { encoding: 'utf8' })
-    list = out
+let competitorRefreshing = false
+
+function refreshCompetingBridgesAsync(): void {
+  if (competitorRefreshing) return
+  competitorRefreshing = true
+  execFile('ps', ['-Ao', 'pid=,command='], { encoding: 'utf8' }, (error, out) => {
+    competitorRefreshing = false
+    if (error) return
+    const next = out
       .split('\n')
       .map(line => line.trim())
       .filter(Boolean)
@@ -1198,17 +1313,20 @@ function findCompetingBridges(): Competitor[] {
         const command = rest.join(' ')
         return { pid: Number(pid), command }
       })
-      // Only processes whose argv[0] really is atvv-link count: a process that merely has the string on
-      // its command line (our own pgrep/grep, say) is not a competitor.
       .filter(item => {
         const argv0 = item.command.split(/\s+/)[0] || ''
         return Number.isFinite(item.pid) && item.pid !== process.pid && /\/atvv-link$/.test(argv0) && !argv0.includes(BRIDGE_PATH)
       })
-  } catch {
-    list = []
+    if (next.length !== competitorCache.list.length) bumpStateRev()
+    competitorCache = { at: Date.now(), list: next }
+  })
+}
+
+function findCompetingBridges(): Competitor[] {
+  if (Date.now() - competitorCache.at >= 60_000) {
+    refreshCompetingBridgesAsync()
   }
-  competitorCache = { at: Date.now(), list }
-  return list
+  return competitorCache.list
 }
 
 /* ── supervisor: the service must not stop "by itself" ───────────────
@@ -1292,15 +1410,36 @@ const server = createServer(async (req, res) => {
 
       case 'GET /events': {
         const raw = url.searchParams.get('since')
+        const waitMsRaw = Number(url.searchParams.get('waitMs') || 0)
+        const waitMs = Number.isFinite(waitMsRaw) ? Math.max(0, Math.min(25_000, waitMsRaw)) : 0
         // bootAt lets the client notice "the daemon restarted": seq goes back to 1 while the client's
         // cursor still holds the old process's large number, so since=37 > head would return no events at
         // all (observed symptom: key events reach the event stream and Hermes does nothing).
-        const boot = { pid: process.pid, bootAt: startedAt }
+        const boot = { pid: process.pid, bootAt: startedAt, stateRev, sttRev }
         if (raw === null || raw === 'head') return json(res, 200, { ...boot, cursor: seq, head: seq, events: [] })
         const since = Number(raw)
         const from = Number.isFinite(since) ? since : 0
-        const slice = events.filter(event => event.seq > from)
-        return json(res, 200, { ...boot, cursor: seq, head: seq, events: slice })
+        let slice = events.filter(event => event.seq > from)
+        if (slice.length === 0 && waitMs > 0 && !shuttingDown) {
+          await new Promise<void>(resolve => {
+            let done = false
+            const finish = () => {
+              if (done) return
+              done = true
+              clearTimeout(timer)
+              eventWaiters.delete(finish)
+              req.off('close', finish)
+              resolve()
+            }
+            const timer = setTimeout(finish, waitMs)
+            timer.unref?.()
+            eventWaiters.add(finish)
+            req.on('close', finish)
+          })
+          if (res.destroyed || req.destroyed) return
+          slice = events.filter(event => event.seq > from)
+        }
+        return json(res, 200, { pid: process.pid, bootAt: startedAt, stateRev, sttRev, cursor: seq, head: seq, events: slice })
       }
 
       case 'POST /consume': {
@@ -1454,6 +1593,8 @@ const server = createServer(async (req, res) => {
         return json(res, 200, { entries: readHistory(Number(url.searchParams.get('limit') || 50)) })
 
       case 'DELETE /history':
+        historyCount = 0
+        bumpStateRev()
         if (existsSync(HISTORY_FILE)) writeFileSync(HISTORY_FILE, '', { mode: 0o600 })
         return json(res, 200, { ok: true })
 
@@ -1550,7 +1691,9 @@ let shuttingDown = false
 async function shutdown(reason: string): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
+  wakeWaiters()
   log(`exit: ${reason}`)
+  flushLogsNowSync()
   await service.stop().catch(() => undefined)
   server.close()
   process.exit(0)

@@ -33,7 +33,7 @@ if ! node dev/build.mjs; then
   exit 1
 fi
 
-suites="harness model-precision hid-filter devices-registry profile-render"
+suites="harness model-precision hid-filter devices-registry profile-render optimization"
 total=0
 passed=0
 failed=0

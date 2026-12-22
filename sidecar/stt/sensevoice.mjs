@@ -143,6 +143,7 @@ function createSenseVoiceTranscriber({
   let engine = null;
   let calls = 0;
   let lastLoadMs = null;
+  let lastLanguage = null;
   const paths = resolveModelPaths({ modelDir, vadModel, modelFile, precision });
   const load = () => {
     if (engine) return engine;
@@ -189,21 +190,24 @@ ${paths.problems.map((line) => `  \xB7 ${line}`).join("\n")}`
       segmentSeconds + minSilenceSeconds + 1
     );
     lastLoadMs = Date.now() - startedAt;
+    lastLanguage = "auto";
     log(`[stt] SenseVoice loaded ${paths.model} (${lastLoadMs} ms)`);
     engine = { sherpa, recognizer, detector, nativeConfig, sampleRate: 16e3 };
     return engine;
   };
-  const transcribe = (wavBytes, { language = "zh" } = {}) => {
-    if (wavBytes.byteLength > maxAudioBytes) {
-      throw new Error(`audio too large: ${wavBytes.byteLength} bytes`);
-    }
+  const runInference = (samples, sampleRate, language) => {
+    if (sampleRate !== 16e3) throw new Error(`recogniser accepts 16 kHz only, got ${sampleRate} Hz`);
     const { recognizer, detector, nativeConfig } = load();
     const startedAt = Date.now();
-    const { sampleRate, samples } = decodeWav(wavBytes);
-    if (sampleRate !== 16e3) throw new Error(`recogniser accepts 16 kHz only, got ${sampleRate} Hz`);
-    const audio = Float32Array.from(samples, (value) => value / 32768);
-    nativeConfig.modelConfig.senseVoice.language = language || "auto";
-    recognizer.setConfig(nativeConfig);
+    const audio = new Float32Array(samples.length);
+    const inv = 1 / 32768;
+    for (let i = 0; i < samples.length; i++) audio[i] = samples[i] * inv;
+    const targetLanguage = language || "auto";
+    if (targetLanguage !== lastLanguage) {
+      nativeConfig.modelConfig.senseVoice.language = targetLanguage;
+      recognizer.setConfig(nativeConfig);
+      lastLanguage = targetLanguage;
+    }
     detector.reset();
     const texts = [];
     let firstSegment = true;
@@ -242,8 +246,22 @@ ${paths.problems.map((line) => `  \xB7 ${line}`).join("\n")}`
       inferenceSeconds: (Date.now() - startedAt) / 1e3
     };
   };
+  const transcribe = (wavBytes, { language = "zh" } = {}) => {
+    if (wavBytes.byteLength > maxAudioBytes) {
+      throw new Error(`audio too large: ${wavBytes.byteLength} bytes`);
+    }
+    const { sampleRate, samples } = decodeWav(wavBytes);
+    return runInference(samples, sampleRate, language);
+  };
+  const transcribePcm = (samples, sampleRate, { language = "zh" } = {}) => {
+    if (samples.byteLength > maxAudioBytes) {
+      throw new Error(`audio too large: ${samples.byteLength} bytes`);
+    }
+    return runInference(samples, sampleRate, language);
+  };
   return {
     transcribe,
+    transcribePcm,
     paths,
     get info() {
       return {

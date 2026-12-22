@@ -70,7 +70,8 @@ const ctx = {
   rest: async (path2, _opts) => {
     if (path2.startsWith("/state")) return state;
     if (path2.startsWith("/events")) {
-      const since = String(path2.split("since=")[1]);
+      const qs = new URLSearchParams(path2.split("?")[1] || "");
+      const since = String(qs.get("since") || "head");
       if (since === "head") return { cursor: 0, head: 0, events: [] };
       const events = queue.filter((e) => e.seq > Number(since));
       return {

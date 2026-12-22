@@ -306,6 +306,7 @@ export interface SenseVoiceOptions extends ResolveModelOptions {
 
 export interface SenseVoiceTranscriber {
   transcribe(wavBytes: Uint8Array, opts?: { language?: string }): TranscribeResult
+  transcribePcm(samples: Int16Array, sampleRate: number, opts?: { language?: string }): TranscribeResult
   paths: ModelPaths
   readonly info: TranscriberInfo
   dispose(): void
@@ -340,6 +341,7 @@ export function createSenseVoiceTranscriber({
   let engine: LoadedEngine | null = null
   let calls = 0
   let lastLoadMs: number | null = null
+  let lastLanguage: string | null = null
 
   const paths = resolveModelPaths({ modelDir, vadModel, modelFile, precision })
 
@@ -388,26 +390,30 @@ export function createSenseVoiceTranscriber({
       segmentSeconds + minSilenceSeconds + 1
     )
     lastLoadMs = Date.now() - startedAt
+    lastLanguage = 'auto'
     log(`[stt] SenseVoice loaded ${paths.model} (${lastLoadMs} ms)`)
     engine = { sherpa, recognizer, detector, nativeConfig, sampleRate: 16_000 }
     return engine
   }
 
-  const transcribe = (
-    wavBytes: Uint8Array,
-    { language = 'zh' }: { language?: string } = {}
+  const runInference = (
+    samples: Int16Array,
+    sampleRate: number,
+    language: string
   ): TranscribeResult => {
-    if (wavBytes.byteLength > maxAudioBytes) {
-      throw new Error(`audio too large: ${wavBytes.byteLength} bytes`)
-    }
+    if (sampleRate !== 16_000) throw new Error(`recogniser accepts 16 kHz only, got ${sampleRate} Hz`)
     const { recognizer, detector, nativeConfig } = load()
     const startedAt = Date.now()
-    const { sampleRate, samples } = decodeWav(wavBytes)
-    if (sampleRate !== 16_000) throw new Error(`recogniser accepts 16 kHz only, got ${sampleRate} Hz`)
-    const audio = Float32Array.from(samples, value => value / 32768)
+    const audio = new Float32Array(samples.length)
+    const inv = 1 / 32768
+    for (let i = 0; i < samples.length; i++) audio[i] = (samples[i] as number) * inv
 
-    nativeConfig.modelConfig.senseVoice.language = language || 'auto'
-    recognizer.setConfig(nativeConfig)
+    const targetLanguage = language || 'auto'
+    if (targetLanguage !== lastLanguage) {
+      nativeConfig.modelConfig.senseVoice.language = targetLanguage
+      recognizer.setConfig(nativeConfig)
+      lastLanguage = targetLanguage
+    }
     detector.reset()
 
     const texts: string[] = []
@@ -448,8 +454,31 @@ export function createSenseVoiceTranscriber({
     }
   }
 
+  const transcribe = (
+    wavBytes: Uint8Array,
+    { language = 'zh' }: { language?: string } = {}
+  ): TranscribeResult => {
+    if (wavBytes.byteLength > maxAudioBytes) {
+      throw new Error(`audio too large: ${wavBytes.byteLength} bytes`)
+    }
+    const { sampleRate, samples } = decodeWav(wavBytes)
+    return runInference(samples, sampleRate, language)
+  }
+
+  const transcribePcm = (
+    samples: Int16Array,
+    sampleRate: number,
+    { language = 'zh' }: { language?: string } = {}
+  ): TranscribeResult => {
+    if (samples.byteLength > maxAudioBytes) {
+      throw new Error(`audio too large: ${samples.byteLength} bytes`)
+    }
+    return runInference(samples, sampleRate, language)
+  }
+
   return {
     transcribe,
+    transcribePcm,
     paths,
     get info(): TranscriberInfo {
       return {

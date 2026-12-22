@@ -21,9 +21,21 @@ export class FrameAccumulator {
   append(chunk: Uint8Array): Uint8Array[] {
     if (chunk.length === 0) return [];
 
-    const merged = new Uint8Array(this.#pending.length + chunk.length);
+    const pendingLen = this.#pending.length;
+    if (pendingLen === 0) {
+      const frames: Uint8Array[] = [];
+      let offset = 0;
+      while (chunk.length - offset >= this.frameSize) {
+        frames.push(chunk.subarray(offset, offset + this.frameSize));
+        offset += this.frameSize;
+      }
+      this.#pending = offset < chunk.length ? chunk.slice(offset) : new Uint8Array(0);
+      return frames;
+    }
+
+    const merged = new Uint8Array(pendingLen + chunk.length);
     merged.set(this.#pending, 0);
-    merged.set(chunk, this.#pending.length);
+    merged.set(chunk, pendingLen);
 
     const frames: Uint8Array[] = [];
     let offset = 0;
