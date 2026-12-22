@@ -148,7 +148,8 @@ const ctx = {
   rest: async (path: string, _opts?: unknown): Promise<unknown> => {
     if (path.startsWith('/state')) return state
     if (path.startsWith('/events')) {
-      const since = String(path.split('since=')[1])
+      const qs = new URLSearchParams(path.split('?')[1] || '')
+      const since = String(qs.get('since') || 'head')
       if (since === 'head') return { cursor: 0, head: 0, events: [] }
       const events = queue.filter(e => e.seq > Number(since))
       return {

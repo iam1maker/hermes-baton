@@ -18,18 +18,34 @@ daemon lifecycle lives (start on demand, self-heal, structured errors).
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import json
 import sys
-import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import Response
 
 ROUTER_VERSION = "1.0.0"
 
 router = APIRouter()
+
+_ASYNC_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+
+def _async_client(port: int) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    client = _ASYNC_CLIENTS.get(loop)
+    if client is None or client.is_closed or str(client.base_url).rstrip("/") != f"http://127.0.0.1:{port}":
+        client = httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}",
+            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+        )
+        _ASYNC_CLIENTS[loop] = client
+    return client
 
 
 def _runtime():
@@ -72,9 +88,56 @@ def state() -> dict[str, Any]:
 
 
 @router.get("/events")
-def events(since: str = Query("head", description="last seen cursor, or 'head'")) -> dict[str, Any]:
+async def events(
+    since: str = Query("head", description="last seen cursor, or 'head'"),
+    waitMs: int = Query(0, ge=0, le=25000, description="long-poll wait window in ms"),
+) -> dict[str, Any]:
+    """Async long-poll proxy so 20s waits suspend on the event loop instead of pinning a host worker thread."""
+    runtime = _runtime()
+    wait = max(0, min(25000, int(waitMs)))
+    params: dict[str, Any] = {"since": since}
+    if wait > 0:
+        params["waitMs"] = wait
+    timeout = (wait / 1000.0) + 8.0 if wait > 0 else 15.0
+
+    async def _fetch() -> tuple[int, bytes]:
+        headers = {"accept": "application/json"}
+        token = runtime._token()
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        client = _async_client(runtime.PORT)
+        resp = await client.get("/events", params=params, headers=headers, timeout=timeout)
+        return resp.status_code, resp.content
+
     try:
-        return _runtime().events(since)
+        if runtime._READY:
+            try:
+                status, payload = await _fetch()
+                if status == 200:
+                    return json.loads(payload.decode("utf-8")) if payload else {}
+                if status != 401:
+                    detail = payload.decode("utf-8", "replace")[:400]
+                    try:
+                        detail = json.loads(detail).get("error") or detail
+                    except Exception:
+                        pass
+                    raise runtime._HttpStatusError(status, f"GET /events -> HTTP {status}: {detail}")
+            except runtime._HttpStatusError:
+                raise
+            except (httpx.HTTPError, OSError):
+                runtime._READY = False
+        ok, error = await asyncio.to_thread(runtime.ensure_running)
+        if not ok:
+            raise RuntimeError(error or "baton daemon is not running")
+        status, payload = await _fetch()
+        if status >= 400:
+            detail = payload.decode("utf-8", "replace")[:400]
+            try:
+                detail = json.loads(detail).get("error") or detail
+            except Exception:
+                pass
+            raise runtime._HttpStatusError(status, f"GET /events -> HTTP {status}: {detail}")
+        return json.loads(payload.decode("utf-8")) if payload else {}
     except RuntimeError as error:
         raise _fail(error) from None
 
@@ -257,15 +320,10 @@ def logs(lines: int = Query(80, ge=1, le=400)) -> dict[str, Any]:
 def last_audio() -> Response:
     """The last utterance as WAV, so the page can play back what it heard."""
     runtime = _runtime()
-    ok, error = runtime.ensure_running()
-    if not ok:
-        raise HTTPException(status_code=503, detail=error or "daemon is not running")
-    url = f"{runtime.BASE}/audio/last"
-    token = runtime._token()  # noqa: SLF001 — same package
-    request = urllib.request.Request(url, headers={"authorization": f"Bearer {token}"} if token else {})
     try:
-        with urllib.request.urlopen(request, timeout=6) as response:
-            payload = response.read()
-    except Exception as request_error:  # noqa: BLE001 — 404 means "nothing recorded yet"
-        raise HTTPException(status_code=404, detail=f"no recording yet: {request_error}") from None
+        status, payload = runtime.raw_get("/audio/last", timeout=6.0)
+    except RuntimeError as request_error:
+        raise HTTPException(status_code=503, detail=str(request_error)) from None
+    if status >= 400:
+        raise HTTPException(status_code=404, detail=f"no recording yet (HTTP {status})")
     return Response(content=payload, media_type="audio/wav", headers={"cache-control": "no-store"})

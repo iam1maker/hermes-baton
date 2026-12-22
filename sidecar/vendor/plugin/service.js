@@ -94,6 +94,7 @@ class RemoteMicService extends TypedEmitter {
   #utterances;
   #preflight;
   #transcribe;
+  #transcribePcm;
   #trimMs;
   #cutoffHz;
   #autoRestart;
@@ -119,6 +120,7 @@ class RemoteMicService extends TypedEmitter {
   constructor({
     transport,
     transcribe,
+    transcribePcm,
     gapMs = 350,
     maxMs = 3e4,
     trimMs = 200,
@@ -136,6 +138,7 @@ class RemoteMicService extends TypedEmitter {
     super();
     this.#transport = transport;
     this.#transcribe = transcribe;
+    this.#transcribePcm = transcribePcm;
     this.#log = log;
     this.#trimMs = trimMs;
     this.#cutoffHz = cutoffHz;
@@ -174,8 +177,9 @@ class RemoteMicService extends TypedEmitter {
     this.setState("stopped");
   }
   /** Swap the recogniser without restarting the link (settings page). */
-  setTranscriber(transcribe) {
+  setTranscriber(transcribe, transcribePcm) {
     this.#transcribe = transcribe;
+    this.#transcribePcm = transcribePcm;
   }
   /** Apply segmentation/front-end changes; the live utterance uses the new gap. */
   setAudioOptions(options) {
@@ -340,6 +344,7 @@ class RemoteMicService extends TypedEmitter {
       this.#microphoneOpen = false;
       const command = session.microphoneCloseCommand();
       if (command) transport.write(command.toString("hex"));
+      this.#utterances.flush(reason);
       if (this.#state === "capturing") this.setState("ready", reason);
     });
     this.#utterances.on("utterance", (utterance) => {
@@ -384,9 +389,8 @@ class RemoteMicService extends TypedEmitter {
         this.setState("ready");
         return;
       }
-      const wav = encodeWav(prepared, sampleRate);
       this.setState("transcribing");
-      const result = await this.#transcribe(new Uint8Array(wav), signal);
+      const result = this.#transcribePcm ? await this.#transcribePcm(prepared, sampleRate, signal) : await this.#transcribe(new Uint8Array(encodeWav(prepared, sampleRate)), signal);
       const text = result.text.trim();
       if (text.length === 0) {
         this.#log("[stt] empty transcript");

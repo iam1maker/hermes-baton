@@ -678,12 +678,44 @@ var store = {
   busy: false
 };
 var listenWin = { until: 0, phase: "idle", text: "", entry: null, note: "", lingerMs: 8e3 };
+var disposed = false;
+var sttCardMounted = false;
+var lastStateRev = null;
+var lastSttRev = null;
+var pollInFlight = false;
+var listenTickTimer = null;
+function scheduleListenTick() {
+  if (disposed) return;
+  cancel(listenTickTimer);
+  listenTickTimer = null;
+  if (!listenWin.until) return;
+  const step = () => {
+    listenTickTimer = null;
+    if (disposed || !listenWin.until) return;
+    if (Date.now() > listenWin.until) {
+      const phase = listenWin.phase;
+      listenWin.until = 0;
+      if (phase === "waiting" || phase === "capturing") listenSettle("timeout");
+      else if (phase !== "idle") {
+        listenWin.phase = "idle";
+        publish();
+      }
+      return;
+    }
+    if (listenWin.phase === "waiting" || listenWin.phase === "capturing") {
+      publish();
+    }
+    listenTickTimer = later(step, 500);
+  };
+  listenTickTimer = later(step, 500);
+}
 function startListenWindow(ms) {
   listenWin.until = Date.now() + ms;
   listenWin.phase = "waiting";
   listenWin.text = "";
   listenWin.entry = null;
   listenWin.note = "";
+  scheduleListenTick();
   publish();
 }
 function listenActive() {
@@ -695,6 +727,7 @@ function listenRemain() {
 function listenSettle(phase) {
   listenWin.phase = phase;
   listenWin.until = Date.now() + listenWin.lingerMs;
+  scheduleListenTick();
   publish();
 }
 var subs = /* @__PURE__ */ new Set();
@@ -764,16 +797,25 @@ function errText(error) {
   const e = error;
   return String(e && e.message || error);
 }
-async function refreshState() {
+async function refreshState(forceStt = false) {
+  if (disposed) return;
+  let prevSttRev = lastSttRev;
   try {
     const snap = await api("/state", { timeoutMs: 15e3 });
+    if (disposed) return;
     store.snap = snap;
     store.error = null;
+    if (typeof snap.stateRev === "number") lastStateRev = snap.stateRev;
+    if (typeof snap.sttRev === "number") lastSttRev = snap.sttRev;
     applyRuntimeConfig(snap);
   } catch (error) {
+    if (disposed) return;
     store.error = errText(error);
   }
-  refreshStt();
+  const shouldFetchStt = forceStt || store.stt === null || typeof lastSttRev === "number" && lastSttRev !== prevSttRev;
+  if (shouldFetchStt && sttCardMounted) {
+    void refreshStt();
+  }
   publish();
 }
 var sttDoneJob = null;
@@ -950,9 +992,12 @@ async function domHas(body) {
   const first = composerDomText();
   if (first === null) return true;
   if (first.includes(probe)) return true;
-  await sleep(120);
+  await sleep(16);
   const second = composerDomText();
-  return second === null ? true : second.includes(probe);
+  if (second === null || second.includes(probe)) return true;
+  await sleep(104);
+  const third = composerDomText();
+  return third === null ? true : third.includes(probe);
 }
 async function insertIntoComposer(text, mode) {
   const body = String(text || "").trim();
@@ -1199,9 +1244,17 @@ function onDomKey(raw, down) {
 var pollTimer = null;
 var tickCount = 0;
 async function tick() {
+  if (disposed) return 2e3;
   tickCount += 1;
+  const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  const waitMs = store.cursor === null ? 0 : hidden ? 25e3 : 2e4;
+  const startedAt = Date.now();
+  let usedLongPoll = false;
   try {
-    const payload = await api("/events?since=" + (store.cursor === null ? "head" : store.cursor), { timeoutMs: 15e3 });
+    const query = store.cursor === null ? "/events?since=head" : "/events?since=" + String(store.cursor) + (waitMs > 0 ? "&waitMs=" + String(waitMs) : "");
+    const payload = await api(query, { timeoutMs: waitMs > 0 ? waitMs + 1e4 : 15e3 });
+    if (disposed) return 2e3;
+    const elapsed = Date.now() - startedAt;
     if (payload && typeof payload.cursor === "number") {
       const bootChanged = payload.bootAt !== void 0 && store.bootId !== null && payload.bootAt !== store.bootId;
       const rewound = typeof payload.head === "number" && store.cursor !== null && payload.head < store.cursor;
@@ -1215,32 +1268,38 @@ async function tick() {
         for (const event of payload.events) handleEvent(event);
         store.lastEventAt = Date.now();
       }
+      if (typeof payload.stateRev === "number") {
+        usedLongPoll = waitMs > 0 && elapsed >= 100;
+        const stateDirty = bootChanged || lastStateRev === null || payload.stateRev !== lastStateRev;
+        const sttDirty = sttCardMounted && (bootChanged || lastSttRev === null || payload.sttRev !== lastSttRev);
+        if (stateDirty) {
+          void refreshState(sttDirty);
+        } else if (sttDirty && typeof payload.sttRev === "number") {
+          lastSttRev = payload.sttRev;
+          void refreshStt();
+        }
+      } else if (tickCount % 4 === 1) {
+        void refreshState();
+      }
+    } else if (tickCount % 4 === 1) {
+      void refreshState();
     }
     if (store.error) {
       store.error = null;
       publish();
     }
   } catch (error) {
+    if (disposed) return 2e3;
     const message = errText(error);
     if (store.error !== message) {
       store.error = message;
       publish();
     }
+    return 2e3;
   }
-  if (listenWin.until) {
-    if (Date.now() > listenWin.until) {
-      const phase = listenWin.phase;
-      listenWin.until = 0;
-      if (phase === "waiting" || phase === "capturing") listenSettle("timeout");
-      else if (phase !== "idle") {
-        listenWin.phase = "idle";
-        publish();
-      }
-    } else if (listenWin.phase === "waiting" || listenWin.phase === "capturing") {
-      publish();
-    }
-  }
-  if (tickCount % 4 === 1) refreshState();
+  if (usedLongPoll) return 50;
+  if (waitMs > 0 && Date.now() - startedAt >= 100) return 50;
+  return hidden ? 2e3 : 400;
 }
 function noticeText(payload) {
   if (payload.kind === "too-short") return fmt(L.notices.tooShort, { ms: Number(payload.audioMs || 0) });
@@ -1320,12 +1379,21 @@ function handleEvent(event) {
   }
 }
 function startPolling() {
-  const interval = () => typeof document !== "undefined" && document.visibilityState === "hidden" ? 2e3 : 400;
-  const loop = () => {
-    tick();
-    pollTimer = later(loop, interval());
+  if (disposed || pollInFlight) return;
+  const loop = async () => {
+    if (disposed || pollInFlight) return;
+    pollInFlight = true;
+    let nextMs = 400;
+    try {
+      nextMs = await tick();
+    } finally {
+      pollInFlight = false;
+    }
+    if (!disposed) {
+      pollTimer = later(() => void loop(), nextMs);
+    }
   };
-  loop();
+  void loop();
 }
 var FS = { micro: 10.5, tiny: 11, small: 11.5, body: 12.5, lead: 13.5, metric: 16, title: 19 };
 function Btn({ children, onClick, active, disabled, tone, title, wide, ghost }) {
@@ -1885,6 +1953,13 @@ async function patchConfig(patch) {
 }
 function SttCard() {
   const s = useStore();
+  useEffect(() => {
+    sttCardMounted = true;
+    if (store.stt === null) void refreshStt();
+    return () => {
+      sttCardMounted = false;
+    };
+  }, []);
   const info = s.stt || {};
   const summary = sttSummary(s.stt);
   const unavailable = !s.stt && Boolean(s.sttError);
@@ -2926,6 +3001,10 @@ var plugin = {
   name: L.plugin.name,
   description: L.plugin.description,
   register(ctx) {
+    disposed = false;
+    pollInFlight = false;
+    lastStateRev = null;
+    lastSttRev = null;
     CTX = ctx;
     REST = (path, options) => ctx.rest(path, options);
     readPrefs();
@@ -2955,6 +3034,11 @@ var plugin = {
     ctx.addEventListener(window, "keydown", (event) => onDomKey(event, true), true);
     ctx.addEventListener(window, "keyup", (event) => onDomKey(event, false), true);
     ctx.onDispose(() => {
+      disposed = true;
+      cancel(pollTimer);
+      pollTimer = null;
+      cancel(listenTickTimer);
+      listenTickTimer = null;
       timers.forEach((id) => clearTimeout(id));
       timers.clear();
       engine.states = {};

@@ -31,11 +31,20 @@ export type RemoteMicServiceEvents = {
 /** Anything that can transcribe a canonical 16 kHz mono WAV. */
 export type Transcriber = (audio: Uint8Array, signal: AbortSignal) => Promise<{ text: string; audioSeconds?: number; inferenceSeconds?: number }>;
 
+/** Optional zero-WAV fast-path for local PCM inference. */
+export type PcmTranscriber = (
+  samples: Int16Array,
+  sampleRate: number,
+  signal: AbortSignal
+) => Promise<{ text: string; audioSeconds?: number; inferenceSeconds?: number }>;
+
 export interface RemoteMicServiceOptions {
   /** Bridge transport; owned by the caller. */
   transport: SidecarTransport;
   /** Host-side transcription (dsh speechToText, OpenAI-compatible, or a stub). */
   transcribe: Transcriber;
+  /** Optional PCM fast-path avoiding WAV encode/decode round-trip. */
+  transcribePcm?: PcmTranscriber;
   /** Silence that ends an utterance. */
   gapMs?: number;
   /** Hard cap for one utterance. */
@@ -179,6 +188,7 @@ export class RemoteMicService extends TypedEmitter<RemoteMicServiceEvents> {
   readonly #utterances: UtteranceBuffer;
   readonly #preflight: (() => string | null) | undefined;
   #transcribe: Transcriber;
+  #transcribePcm?: PcmTranscriber;
   #trimMs: number;
   #cutoffHz: number;
   #autoRestart: boolean;
@@ -206,6 +216,7 @@ export class RemoteMicService extends TypedEmitter<RemoteMicServiceEvents> {
   constructor({
     transport,
     transcribe,
+    transcribePcm,
     gapMs = 350,
     maxMs = 30_000,
     trimMs = 200,
@@ -222,6 +233,7 @@ export class RemoteMicService extends TypedEmitter<RemoteMicServiceEvents> {
     super();
     this.#transport = transport;
     this.#transcribe = transcribe;
+    this.#transcribePcm = transcribePcm;
     this.#log = log;
     this.#trimMs = trimMs;
     this.#cutoffHz = cutoffHz;
@@ -267,8 +279,9 @@ export class RemoteMicService extends TypedEmitter<RemoteMicServiceEvents> {
   }
 
   /** Swap the recogniser without restarting the link (settings page). */
-  setTranscriber(transcribe: Transcriber): void {
+  setTranscriber(transcribe: Transcriber, transcribePcm?: PcmTranscriber): void {
     this.#transcribe = transcribe;
+    this.#transcribePcm = transcribePcm;
   }
 
   /** Apply segmentation/front-end changes; the live utterance uses the new gap. */
@@ -464,6 +477,9 @@ export class RemoteMicService extends TypedEmitter<RemoteMicServiceEvents> {
       this.#microphoneOpen = false;
       const command = session.microphoneCloseCommand();
       if (command) transport.write(command.toString('hex'));
+      // Remote hardware stops streaming only when the voice key is released: flush immediately
+      // instead of waiting an extra gapMs (350ms) before starting transcription.
+      this.#utterances.flush(reason);
       if (this.#state === 'capturing') this.setState('ready', reason);
     });
 
@@ -515,10 +531,11 @@ export class RemoteMicService extends TypedEmitter<RemoteMicServiceEvents> {
         this.setState('ready');
         return;
       }
-      const wav = encodeWav(prepared, sampleRate);
       this.setState('transcribing');
 
-      const result = await this.#transcribe(new Uint8Array(wav), signal);
+      const result = this.#transcribePcm
+        ? await this.#transcribePcm(prepared, sampleRate, signal)
+        : await this.#transcribe(new Uint8Array(encodeWav(prepared, sampleRate)), signal);
       const text = result.text.trim();
       if (text.length === 0) {
         this.#log('[stt] empty transcript');
